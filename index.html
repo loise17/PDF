@@ -665,20 +665,24 @@
     }
 
     // ---- Folder & File Drag-and-Drop Extraction ----
+    function isPdfName(name) {
+      return Boolean(name) && !name.startsWith('._') && name.toLowerCase().endsWith('.pdf');
+    }
+
     function readAllDirEntries(dirReader) {
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve) => {
         const all = [];
         function readBatch() {
           dirReader.readEntries(
             (batch) => {
-              if (!batch.length) {
+              if (!batch || !batch.length) {
                 resolve(all);
               } else {
                 all.push(...batch);
                 readBatch();
               }
             },
-            reject
+            () => resolve(all)
           );
         }
         readBatch();
@@ -691,21 +695,60 @@
       });
     }
 
-    async function traverseEntry(entry, prefix = '') {
+    async function traverseEntry(entry, prefix = '', stats = { skipped: 0 }) {
       if (!entry) return [];
       if (entry.isFile) {
-        const file = await fileFromEntry(entry);
-        const relPath = prefix ? `${prefix}/${file.name}` : file.name;
-        return [{ file, relPath }];
+        if (!isPdfName(entry.name)) return [];
+        try {
+          const file = await fileFromEntry(entry);
+          const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+          return [{ file, relPath }];
+        } catch (_) {
+          stats.skipped++;
+          return [];
+        }
       }
       if (entry.isDirectory) {
-        const reader = entry.createReader();
-        const children = await readAllDirEntries(reader);
         const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
         const results = [];
-        for (const child of children) {
-          const sub = await traverseEntry(child, nextPrefix);
-          results.push(...sub);
+        try {
+          const reader = entry.createReader();
+          const children = await readAllDirEntries(reader);
+          for (const child of children) {
+            const sub = await traverseEntry(child, nextPrefix, stats);
+            results.push(...sub);
+          }
+        } catch (_) {
+          stats.skipped++;
+        }
+        return results;
+      }
+      return [];
+    }
+
+    async function traverseHandle(handle, prefix = '', stats = { skipped: 0 }) {
+      if (!handle) return [];
+      if (handle.kind === 'file') {
+        if (!isPdfName(handle.name)) return [];
+        try {
+          const file = await handle.getFile();
+          const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+          return [{ file, relPath }];
+        } catch (_) {
+          stats.skipped++;
+          return [];
+        }
+      }
+      if (handle.kind === 'directory') {
+        const nextPrefix = prefix ? `${prefix}/${handle.name}` : handle.name;
+        const results = [];
+        try {
+          for await (const child of handle.values()) {
+            const sub = await traverseHandle(child, nextPrefix, stats);
+            results.push(...sub);
+          }
+        } catch (_) {
+          stats.skipped++;
         }
         return results;
       }
@@ -713,26 +756,67 @@
     }
 
     async function extractDroppedFiles(dataTransfer) {
-      const dtItems = dataTransfer.items;
-      if (dtItems && dtItems.length > 0 && typeof dtItems[0].webkitGetAsEntry === 'function') {
-        const entries = [];
-        for (let i = 0; i < dtItems.length; i++) {
-          const entry = dtItems[i].webkitGetAsEntry();
-          if (entry) entries.push(entry);
+      const dtItems = Array.from(dataTransfer.items || []);
+      const rawFiles = Array.from(dataTransfer.files || []);
+      const stats = { skipped: 0 };
+
+      // Grab both handle promises and legacy entries synchronously before any await
+      const handlePromises = dtItems.map((item) => {
+        if (typeof item.getAsFileSystemHandle !== 'function') return null;
+        try {
+          return item.getAsFileSystemHandle();
+        } catch (_) {
+          return null;
         }
-        if (entries.length > 0) {
+      });
+      const legacyEntries = dtItems
+        .map((item) => {
+          if (typeof item.webkitGetAsEntry !== 'function') return null;
+          try {
+            return item.webkitGetAsEntry();
+          } catch (_) {
+            return null;
+          }
+        })
+        .filter(Boolean);
+
+      // 1. Prefer modern File System Access API (immune to #/% URI EncodingError)
+      const activeHandlePromises = handlePromises.filter(Boolean);
+      if (activeHandlePromises.length > 0) {
+        const handles = (
+          await Promise.all(activeHandlePromises.map((p) => p.catch(() => null)))
+        ).filter(Boolean);
+        if (handles.length > 0) {
           const collected = [];
-          for (const entry of entries) {
-            const files = await traverseEntry(entry);
+          for (const handle of handles) {
+            const files = await traverseHandle(handle, '', stats);
             collected.push(...files);
           }
-          return collected;
+          if (collected.length > 0 || legacyEntries.length === 0) {
+            return { records: collected, skipped: stats.skipped };
+          }
         }
       }
-      return Array.from(dataTransfer.files).map((file) => ({
-        file,
-        relPath: file.webkitRelativePath || file.name,
-      }));
+
+      // 2. Fallback to webkitGetAsEntry (Safari / file://)
+      if (legacyEntries.length > 0) {
+        const legacyStats = { skipped: 0 };
+        const collected = [];
+        for (const entry of legacyEntries) {
+          const files = await traverseEntry(entry, '', legacyStats);
+          collected.push(...files);
+        }
+        return { records: collected, skipped: legacyStats.skipped };
+      }
+
+      // 3. Plain file list fallback
+      return {
+        records: rawFiles.map((file) => ({
+          file,
+          relPath: file.webkitRelativePath || file.name,
+        })),
+        skipped: 0,
+      };
     }
 
     // ---- UI Events ----
@@ -769,10 +853,14 @@
       e.preventDefault();
       dropzone.classList.remove('dragover');
       try {
-        const records = await extractDroppedFiles(e.dataTransfer);
+        const { records, skipped } = await extractDroppedFiles(e.dataTransfer);
+        if (!records.length && skipped > 0) {
+          alert('浏览器无法通过拖拽读取该文件夹中的文件（可能包含特殊字符或权限限制），请改用「选择整个文件夹」按钮。');
+          return;
+        }
         handleFileRecords(records);
       } catch (err) {
-        alert('读取文件夹失败：' + (err.message || err));
+        alert('拖拽读取失败，请改用「选择整个文件夹」按钮。详情：' + (err.message || err));
       }
     });
 
