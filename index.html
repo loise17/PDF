@@ -495,10 +495,17 @@
         'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
       ],
+      jszip: [
+        'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js',
+        'https://unpkg.com/jszip@3.10.1/dist/jszip.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
+      ],
     };
 
     let engineMode = 'detecting'; // 'server' | 'browser'
     let browserLibsPromise = null;
+    let jszipPromise = null;
+    const activeZipUrls = [];
     let currentPreset = 'medium';
     const items = [];
     const queue = [];
@@ -659,7 +666,35 @@
       return browserLibsPromise;
     }
 
-    // ---- Pure-JS ZIP builder (STORE mode + UTF-8 filenames, zero dependencies) ----
+    function ensureJsZip() {
+      if (window.JSZip) return Promise.resolve(window.JSZip);
+      if (!jszipPromise) {
+        jszipPromise = loadScriptWithFallback(SCRIPT_CANDIDATES.jszip)
+          .then(() => window.JSZip || null)
+          .catch(() => {
+            jszipPromise = null;
+            return null;
+          });
+      }
+      return jszipPromise;
+    }
+
+    function sanitizeZipPath(rawPath) {
+      return rawPath
+        .replace(/^\/+/, '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((seg) =>
+          seg
+            .replace(/[<>:"|?*\x00-\x1f]/g, '_')
+            .replace(/[. ]+$/g, '')
+            .trim()
+        )
+        .filter((seg) => seg && seg !== '.' && seg !== '..')
+        .join('/');
+    }
+
+    // ---- Hardened Pure-JS ZIP builder (offline fallback: explicit dirs + UNIX/DOS attrs + UTF-8) ----
     const CRC32_TABLE = (() => {
       const table = new Uint32Array(256);
       for (let i = 0; i < 256; i++) {
@@ -686,6 +721,7 @@
       const localParts = [];
       const centralParts = [];
       let offset = 0;
+      let totalEntries = 0;
 
       const now = new Date();
       const dosTime =
@@ -697,29 +733,19 @@
         (((now.getMonth() + 1) & 0x0f) << 5) |
         (now.getDate() & 0x1f);
 
+      const addedDirs = new Set();
       const usedPaths = new Set();
 
-      for (const entry of entries) {
-        let cleanPath = entry.path.replace(/^\/+/, '').replace(/\\/g, '/');
-        if (usedPaths.has(cleanPath)) {
-          const dotIdx = cleanPath.lastIndexOf('.');
-          const base = dotIdx > 0 ? cleanPath.slice(0, dotIdx) : cleanPath;
-          const ext = dotIdx > 0 ? cleanPath.slice(dotIdx) : '';
-          let n = 2;
-          while (usedPaths.has(`${base}_${n}${ext}`)) n++;
-          cleanPath = `${base}_${n}${ext}`;
-        }
-        usedPaths.add(cleanPath);
-
-        const nameBytes = encoder.encode(cleanPath);
-        const data = entry.data;
-        const crc = crc32(data);
-        const size = data.byteLength;
+      function appendRecord(pathStr, dataBytes, isDir) {
+        const nameBytes = encoder.encode(pathStr);
+        const crc = isDir ? 0 : crc32(dataBytes);
+        const size = isDir ? 0 : dataBytes.byteLength;
+        const extAttr = isDir ? ((0o040755 << 16) | 0x10) >>> 0 : ((0o100644 << 16) | 0x20) >>> 0;
 
         const localHeader = new Uint8Array(30 + nameBytes.length);
         const lv = new DataView(localHeader.buffer);
         lv.setUint32(0, 0x04034b50, true);
-        lv.setUint16(4, 20, true);          // version needed
+        lv.setUint16(4, 20, true);          // version needed 2.0
         lv.setUint16(6, 0x0800, true);      // UTF-8 filename flag
         lv.setUint16(8, 0, true);           // method: STORE
         lv.setUint16(10, dosTime, true);
@@ -731,13 +757,16 @@
         lv.setUint16(28, 0, true);
         localHeader.set(nameBytes, 30);
 
-        localParts.push(localHeader, data);
+        localParts.push(localHeader);
+        if (!isDir && size > 0) {
+          localParts.push(dataBytes);
+        }
 
         const centralHeader = new Uint8Array(46 + nameBytes.length);
         const cv = new DataView(centralHeader.buffer);
         cv.setUint32(0, 0x02014b50, true);
-        cv.setUint16(4, 20, true);
-        cv.setUint16(6, 20, true);
+        cv.setUint16(4, 0x0314, true);      // version made by: UNIX 2.0
+        cv.setUint16(6, 20, true);          // version needed 2.0
         cv.setUint16(8, 0x0800, true);      // UTF-8 filename flag
         cv.setUint16(10, 0, true);          // method: STORE
         cv.setUint16(12, dosTime, true);
@@ -750,12 +779,38 @@
         cv.setUint16(32, 0, true);
         cv.setUint16(34, 0, true);
         cv.setUint16(36, 0, true);
-        cv.setUint32(38, 0, true);
+        cv.setUint32(38, extAttr, true);    // UNIX + DOS file/dir attributes
         cv.setUint32(42, offset, true);
         centralHeader.set(nameBytes, 46);
 
         centralParts.push(centralHeader);
         offset += localHeader.length + size;
+        totalEntries++;
+      }
+
+      for (const entry of entries) {
+        let cleanPath = sanitizeZipPath(entry.path) || 'document.pdf';
+        if (usedPaths.has(cleanPath)) {
+          const dotIdx = cleanPath.lastIndexOf('.');
+          const base = dotIdx > 0 ? cleanPath.slice(0, dotIdx) : cleanPath;
+          const ext = dotIdx > 0 ? cleanPath.slice(dotIdx) : '';
+          let n = 2;
+          while (usedPaths.has(`${base}_${n}${ext}`)) n++;
+          cleanPath = `${base}_${n}${ext}`;
+        }
+        usedPaths.add(cleanPath);
+
+        // Emit explicit parent directory entries
+        const segs = cleanPath.split('/');
+        for (let d = 1; d < segs.length; d++) {
+          const dirPath = segs.slice(0, d).join('/') + '/';
+          if (!addedDirs.has(dirPath)) {
+            addedDirs.add(dirPath);
+            appendRecord(dirPath, new Uint8Array(0), true);
+          }
+        }
+
+        appendRecord(cleanPath, entry.data, false);
       }
 
       let centralSize = 0;
@@ -766,8 +821,8 @@
       ev.setUint32(0, 0x06054b50, true);
       ev.setUint16(4, 0, true);
       ev.setUint16(6, 0, true);
-      ev.setUint16(8, entries.length, true);
-      ev.setUint16(10, entries.length, true);
+      ev.setUint16(8, totalEntries, true);
+      ev.setUint16(10, totalEntries, true);
       ev.setUint32(12, centralSize, true);
       ev.setUint32(16, offset, true);
       ev.setUint16(20, 0, true);
@@ -997,6 +1052,9 @@
       items.forEach((item) => {
         if (item.url) URL.revokeObjectURL(item.url);
       });
+      while (activeZipUrls.length) {
+        URL.revokeObjectURL(activeZipUrls.pop());
+      }
       items.length = 0;
       queue.length = 0;
       lastExportedServerFolder = null;
@@ -1156,23 +1214,47 @@
 
     async function triggerZipExport(doneItems) {
       const { outputFolderName, planned } = buildExportPlan(doneItems);
-      const entries = [];
-      for (const { item, innerRelPath } of planned) {
-        const buf = await item.blob.arrayBuffer();
-        entries.push({
-          path: `${outputFolderName}/${innerRelPath}`,
-          data: new Uint8Array(buf),
+      const safeZipName = sanitizeZipPath(outputFolderName) || 'PDF_compressed';
+      let zipBlob;
+
+      const JSZipCtor = await ensureJsZip();
+      if (JSZipCtor) {
+        const zip = new JSZipCtor();
+        for (const { item, innerRelPath } of planned) {
+          const entryPath = sanitizeZipPath(`${safeZipName}/${innerRelPath}`);
+          const buf = await item.blob.arrayBuffer();
+          zip.file(entryPath, buf, {
+            binary: true,
+            createFolders: true,
+            unixPermissions: '644',
+            dosPermissions: 0x20,
+          });
+        }
+        zipBlob = await zip.generateAsync({
+          type: 'blob',
+          compression: 'STORE',
+          platform: 'UNIX',
         });
+      } else {
+        const entries = [];
+        for (const { item, innerRelPath } of planned) {
+          const buf = await item.blob.arrayBuffer();
+          entries.push({
+            path: `${safeZipName}/${innerRelPath}`,
+            data: new Uint8Array(buf),
+          });
+        }
+        zipBlob = buildZipBlob(entries);
       }
-      const zipBlob = buildZipBlob(entries);
+
       const url = URL.createObjectURL(zipBlob);
+      activeZipUrls.push(url);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${outputFolderName}.zip`;
+      a.download = `${safeZipName}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
 
     downloadZipBtn.addEventListener('click', async () => {
