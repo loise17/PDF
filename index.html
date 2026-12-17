@@ -340,6 +340,26 @@
     .hidden {
       display: none !important;
     }
+
+    .export-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      border-radius: 12px;
+      background: var(--success-soft);
+      border: 1px solid #a7f3d0;
+      color: #065f46;
+      font-size: 13px;
+    }
+
+    .export-banner-text {
+      word-break: break-all;
+      line-height: 1.45;
+    }
   </style>
 </head>
 <body>
@@ -390,10 +410,14 @@
       <div class="list-header">
         <div class="summary" id="summaryText">共 0 个文件</div>
         <div class="actions">
-          <button class="btn btn-primary" id="downloadZipBtn" type="button" disabled>打包下载 ZIP</button>
-          <button class="btn" id="downloadAllBtn" type="button" disabled>逐个下载</button>
+          <button class="btn btn-primary" id="exportFolderBtn" type="button" disabled>导出为文件夹</button>
+          <button class="btn" id="downloadZipBtn" type="button" disabled>打包下载 ZIP</button>
           <button class="btn" id="clearBtn" type="button">清空列表</button>
         </div>
+      </div>
+      <div class="export-banner hidden" id="exportBanner">
+        <div class="export-banner-text" id="exportBannerText"></div>
+        <button class="btn hidden" id="openFolderBtn" type="button">打开文件夹</button>
       </div>
       <div class="file-list" id="fileList"></div>
     </section>
@@ -443,9 +467,13 @@
     const resultsCard = document.getElementById('resultsCard');
     const fileListEl = document.getElementById('fileList');
     const summaryText = document.getElementById('summaryText');
+    const exportFolderBtn = document.getElementById('exportFolderBtn');
     const downloadZipBtn = document.getElementById('downloadZipBtn');
-    const downloadAllBtn = document.getElementById('downloadAllBtn');
     const clearBtn = document.getElementById('clearBtn');
+    const exportBanner = document.getElementById('exportBanner');
+    const exportBannerText = document.getElementById('exportBannerText');
+    const openFolderBtn = document.getElementById('openFolderBtn');
+    let lastExportedServerFolder = null;
 
     function setEngineMode(mode) {
       engineMode = mode;
@@ -888,16 +916,181 @@
       });
       items.length = 0;
       queue.length = 0;
+      lastExportedServerFolder = null;
+      exportBanner.classList.add('hidden');
       render();
     });
 
-    downloadAllBtn.addEventListener('click', () => {
-      items.forEach((item, idx) => {
-        if (item.status === 'done' && item.url) {
-          setTimeout(() => triggerDownload(item), idx * 180);
-        }
-      });
+    openFolderBtn.addEventListener('click', async () => {
+      if (!lastExportedServerFolder) return;
+      try {
+        await fetch('/api/open-folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_path: lastExportedServerFolder }),
+        });
+      } catch (_) {}
     });
+
+    function showExportBanner(message, serverFolderPath = null) {
+      exportBannerText.textContent = message;
+      lastExportedServerFolder = serverFolderPath;
+      if (serverFolderPath) {
+        openFolderBtn.classList.remove('hidden');
+      } else {
+        openFolderBtn.classList.add('hidden');
+      }
+      exportBanner.classList.remove('hidden');
+    }
+
+    function buildExportPlan(doneItems) {
+      const normalized = doneItems.map((item) => ({
+        item,
+        parts: item.relPath.replace(/^\/+/, '').replace(/\\/g, '/').split('/').filter(Boolean),
+      }));
+
+      // If all files came from a single root folder, name output "<root>_已压缩" and keep inner paths clean
+      let commonRoot = null;
+      if (normalized.length > 0 && normalized.every((x) => x.parts.length >= 2)) {
+        const firstRoot = normalized[0].parts[0];
+        if (normalized.every((x) => x.parts[0] === firstRoot)) {
+          commonRoot = firstRoot;
+        }
+      }
+
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const outputFolderName = commonRoot ? `${commonRoot}_已压缩` : `PDF_已压缩_${stamp}`;
+
+      const used = new Set();
+      const planned = normalized.map(({ item, parts }) => {
+        const innerParts = commonRoot ? parts.slice(1) : parts.slice();
+        if (!innerParts.length) innerParts.push(item.file.name || 'document.pdf');
+        let rel = innerParts.join('/');
+        if (used.has(rel)) {
+          const dotIdx = rel.lastIndexOf('.');
+          const base = dotIdx > 0 ? rel.slice(0, dotIdx) : rel;
+          const ext = dotIdx > 0 ? rel.slice(dotIdx) : '';
+          let n = 2;
+          while (used.has(`${base}_${n}${ext}`)) n++;
+          rel = `${base}_${n}${ext}`;
+        }
+        used.add(rel);
+        return { item, innerRelPath: rel };
+      });
+
+      return { outputFolderName, planned };
+    }
+
+    async function exportViaDirectoryPicker(outputFolderName, planned, onProgress) {
+      const parentHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      const rootOutHandle = await parentHandle.getDirectoryHandle(outputFolderName, { create: true });
+
+      for (let i = 0; i < planned.length; i++) {
+        const { item, innerRelPath } = planned[i];
+        onProgress(i + 1, planned.length);
+        const segs = innerRelPath.split('/').filter(Boolean);
+        const fileName = segs.pop();
+        let dirHandle = rootOutHandle;
+        for (const seg of segs) {
+          dirHandle = await dirHandle.getDirectoryHandle(seg, { create: true });
+        }
+        const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(item.blob);
+        await writable.close();
+      }
+      return `${parentHandle.name}/${outputFolderName}`;
+    }
+
+    async function exportViaLocalServer(outputFolderName, planned, onProgress) {
+      let folderPath = null;
+      for (let i = 0; i < planned.length; i++) {
+        const { item, innerRelPath } = planned[i];
+        onProgress(i + 1, planned.length);
+        const buf = await item.blob.arrayBuffer();
+        const url = `/api/save-file?folder=${encodeURIComponent(outputFolderName)}&relpath=${encodeURIComponent(innerRelPath)}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/pdf' },
+          body: buf,
+        });
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const data = await resp.json();
+            if (data.error) errMsg = data.error;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+        const data = await resp.json();
+        folderPath = data.folder_path;
+      }
+      return folderPath;
+    }
+
+    exportFolderBtn.addEventListener('click', async () => {
+      const doneItems = items.filter((i) => i.status === 'done' && i.blob);
+      if (!doneItems.length) return;
+
+      const { outputFolderName, planned } = buildExportPlan(doneItems);
+      exportFolderBtn.disabled = true;
+      const origText = exportFolderBtn.textContent;
+      const updateProgress = (cur, total) => {
+        exportFolderBtn.textContent = `正在写入文件夹 (${cur}/${total})...`;
+      };
+
+      try {
+        if (typeof window.showDirectoryPicker === 'function') {
+          try {
+            const displayPath = await exportViaDirectoryPicker(outputFolderName, planned, updateProgress);
+            showExportBanner(`✅ 已生成压缩文件夹「${displayPath}」（共 ${planned.length} 个 PDF）`);
+            return;
+          } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            if (engineMode !== 'server') throw err;
+            // In embedded webviews where directory picker is blocked, fall back to local Python server
+          }
+        }
+
+        if (engineMode === 'server') {
+          const folderPath = await exportViaLocalServer(outputFolderName, planned, updateProgress);
+          showExportBanner(`✅ 已生成压缩文件夹：${folderPath}（共 ${planned.length} 个 PDF）`, folderPath);
+          return;
+        }
+
+        // Fallback for browsers without File System Access API (e.g. Safari on GitHub Pages)
+        await triggerZipExport(doneItems);
+        showExportBanner(`当前浏览器不支持直接写入文件夹，已为你打包下载「${outputFolderName}.zip」，双击即可解压为文件夹。`);
+      } catch (err) {
+        alert('导出文件夹失败：' + (err.message || err));
+      } finally {
+        exportFolderBtn.textContent = origText;
+        render();
+      }
+    });
+
+    async function triggerZipExport(doneItems) {
+      const { outputFolderName, planned } = buildExportPlan(doneItems);
+      const entries = [];
+      for (const { item, innerRelPath } of planned) {
+        const buf = await item.blob.arrayBuffer();
+        entries.push({
+          path: `${outputFolderName}/${innerRelPath}`,
+          data: new Uint8Array(buf),
+        });
+      }
+      const zipBlob = buildZipBlob(entries);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${outputFolderName}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
 
     downloadZipBtn.addEventListener('click', async () => {
       const doneItems = items.filter((i) => i.status === 'done' && i.blob);
@@ -908,23 +1101,7 @@
       downloadZipBtn.textContent = '正在打包 ZIP...';
 
       try {
-        const entries = [];
-        for (const item of doneItems) {
-          const buf = await item.blob.arrayBuffer();
-          entries.push({
-            path: outputZipPath(item.relPath),
-            data: new Uint8Array(buf),
-          });
-        }
-        const zipBlob = buildZipBlob(entries);
-        const url = URL.createObjectURL(zipBlob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `compressed_pdfs_${doneItems.length}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        await triggerZipExport(doneItems);
       } finally {
         downloadZipBtn.textContent = origText;
         render();
@@ -1208,8 +1385,8 @@
           ? `共 ${items.length} 个 PDF，已完成 ${doneItems.length} 个，累计节省 <strong>${formatSize(totalSaved)}</strong>`
           : `共 ${items.length} 个 PDF，正在依次压缩...`;
 
+      exportFolderBtn.disabled = doneItems.length === 0;
       downloadZipBtn.disabled = doneItems.length === 0;
-      downloadAllBtn.disabled = doneItems.length === 0;
 
       fileListEl.innerHTML = '';
       items.forEach((item) => {

@@ -4,6 +4,8 @@
 import io
 import json
 import os
+import platform
+import subprocess
 import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +34,46 @@ PRESETS = {
         "jpeg_quality": 48,
     },
 }
+
+
+def sanitize_rel_parts(raw_path: str) -> list[str]:
+    """Sanitize a relative path into safe path segments (preventing traversal)."""
+    cleaned = raw_path.replace("\\", "/").strip("/")
+    parts: list[str] = []
+    for seg in cleaned.split("/"):
+        seg = seg.strip()
+        if not seg or seg in (".", ".."):
+            continue
+        # Remove control chars
+        seg = "".join(ch for ch in seg if ord(ch) >= 32)
+        if seg:
+            parts.append(seg)
+    return parts
+
+
+def resolve_output_base() -> Path:
+    """Prefer ~/Downloads if writable, otherwise fall back to ./output."""
+    downloads = Path.home() / "Downloads"
+    try:
+        downloads.mkdir(parents=True, exist_ok=True)
+        probe = downloads / ".pdf_compressor_write_test"
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+        return downloads
+    except OSError:
+        fallback = BASE_DIR / "output"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def is_allowed_output_dir(target: Path) -> bool:
+    """Check that target path is inside ~/Downloads or ./output."""
+    resolved = target.resolve()
+    allowed_roots = [
+        (Path.home() / "Downloads").resolve(),
+        (BASE_DIR / "output").resolve(),
+    ]
+    return any(resolved == root or root in resolved.parents for root in allowed_roots)
 
 
 def compress_pdf_bytes(pdf_bytes: bytes, preset_name: str = "medium") -> tuple[bytes, dict]:
@@ -162,26 +204,36 @@ class CompressorHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self._send_json(200, {"status": "ok"})
+            self._send_json(200, {"status": "ok", "local_folder_export": True})
             return
 
         self.send_error(404, "Not Found")
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/api/compress":
-            self.send_error(404, "Not Found")
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/api/compress":
+            self._handle_compress(query)
             return
 
-        query = urllib.parse.parse_qs(parsed.query)
-        preset = query.get("preset", ["medium"])[0]
+        if parsed.path == "/api/save-file":
+            self._handle_save_file(query)
+            return
 
+        if parsed.path == "/api/open-folder":
+            self._handle_open_folder()
+            return
+
+        self.send_error(404, "Not Found")
+
+    def _handle_compress(self, query: dict):
+        preset = query.get("preset", ["medium"])[0]
         content_length = int(self.headers.get("Content-Length", "0"))
         if content_length <= 0:
             self._send_json(400, {"error": "未收到 PDF 文件数据"})
             return
 
-        # 300 MB safety cap
         if content_length > 300 * 1024 * 1024:
             self._send_json(413, {"error": "单个文件不能超过 300MB"})
             return
@@ -208,6 +260,67 @@ class CompressorHandler(BaseHTTPRequestHandler):
         self.send_header("X-Images-Optimized", str(stats["images_optimized"]))
         self.end_headers()
         self.wfile.write(compressed_bytes)
+
+    def _handle_save_file(self, query: dict):
+        folder_raw = query.get("folder", ["PDF_已压缩"])[0]
+        relpath_raw = query.get("relpath", ["document.pdf"])[0]
+
+        folder_parts = sanitize_rel_parts(folder_raw)
+        folder_name = folder_parts[0] if folder_parts else "PDF_已压缩"
+        rel_parts = sanitize_rel_parts(relpath_raw)
+        if not rel_parts:
+            rel_parts = ["document.pdf"]
+
+        content_length = int(self.headers.get("Content-Length", "0"))
+        if content_length <= 0 or content_length > 300 * 1024 * 1024:
+            self._send_json(400, {"error": "无效的文件大小"})
+            return
+
+        file_bytes = self.rfile.read(content_length)
+
+        try:
+            base_dir = resolve_output_base()
+            folder_dir = base_dir / folder_name
+            target_file = folder_dir.joinpath(*rel_parts)
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(file_bytes)
+        except Exception as exc:
+            self._send_json(500, {"error": f"写入文件夹失败: {exc}"})
+            return
+
+        self._send_json(
+            200,
+            {
+                "folder_path": str(folder_dir),
+                "saved_path": str(target_file),
+            },
+        )
+
+    def _handle_open_folder(self):
+        content_length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        try:
+            data = json.loads(body.decode("utf-8"))
+            folder_path = Path(data.get("folder_path", ""))
+        except Exception:
+            self._send_json(400, {"error": "参数错误"})
+            return
+
+        if not folder_path.exists() or not folder_path.is_dir() or not is_allowed_output_dir(folder_path):
+            self._send_json(400, {"error": "无效的输出文件夹路径"})
+            return
+
+        try:
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.Popen(["open", str(folder_path)])
+            elif system == "Windows":
+                subprocess.Popen(["explorer", str(folder_path)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder_path)])
+            self._send_json(200, {"status": "opened"})
+        except Exception as exc:
+            self._send_json(500, {"error": f"无法打开文件夹: {exc}"})
 
 
 def main():
