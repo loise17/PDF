@@ -16,8 +16,6 @@
       --primary-soft: #eff6ff;
       --success: #059669;
       --success-soft: #ecfdf5;
-      --warning: #b45309;
-      --warning-soft: #fffbeb;
       --danger: #dc2626;
       --danger-soft: #fef2f2;
       --radius: 16px;
@@ -154,7 +152,7 @@
     .dropzone {
       border: 2px dashed #cbd5e1;
       border-radius: 14px;
-      padding: 44px 20px;
+      padding: 36px 20px;
       text-align: center;
       cursor: pointer;
       transition: all 0.18s ease;
@@ -189,6 +187,14 @@
     .dropzone-hint {
       font-size: 13px;
       color: var(--muted);
+      margin-bottom: 16px;
+    }
+
+    .dropzone-actions {
+      display: inline-flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
     }
 
     .list-header {
@@ -212,6 +218,7 @@
     .actions {
       display: flex;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
     .btn {
@@ -251,6 +258,8 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
+      max-height: 520px;
+      overflow-y: auto;
     }
 
     .file-item {
@@ -276,6 +285,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
       margin-bottom: 4px;
+    }
+
+    .file-path {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 400;
     }
 
     .file-meta {
@@ -332,7 +347,7 @@
     <header>
       <div class="badge" id="engineBadge">● 正在检测运行引擎...</div>
       <h1>PDF 压缩工具</h1>
-      <p class="subtitle" id="subtitleText">把 PDF 拖进来，自动压缩文件体积，所有处理均在本地完成，文件不上传任何服务器</p>
+      <p class="subtitle" id="subtitleText">把 PDF 文件或整个文件夹拖进来，自动批量压缩，所有处理均在本地完成</p>
     </header>
 
     <section class="card">
@@ -357,12 +372,17 @@
     </section>
 
     <section class="card">
-      <div class="section-title">2. 拖入或选择 PDF 文件（支持批量）</div>
+      <div class="section-title">2. 拖入 PDF 文件或整个文件夹（自动扫描子目录）</div>
       <div class="dropzone" id="dropzone">
-        <div class="dropzone-icon">📄</div>
-        <div class="dropzone-title">将 PDF 文件拖拽到这里，或点击选择</div>
-        <div class="dropzone-hint">支持同时拖入多个 PDF，完全在你的设备本地处理</div>
+        <div class="dropzone-icon">📂</div>
+        <div class="dropzone-title">将 PDF 文件或整个文件夹拖拽到这里</div>
+        <div class="dropzone-hint">会自动找出文件夹及子文件夹里的所有 PDF 进行批量压缩</div>
+        <div class="dropzone-actions">
+          <button class="btn btn-primary" id="pickFilesBtn" type="button">选择 PDF 文件</button>
+          <button class="btn" id="pickFolderBtn" type="button">选择整个文件夹</button>
+        </div>
         <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple class="hidden" />
+        <input type="file" id="folderInput" webkitdirectory directory multiple class="hidden" />
       </div>
     </section>
 
@@ -370,7 +390,8 @@
       <div class="list-header">
         <div class="summary" id="summaryText">共 0 个文件</div>
         <div class="actions">
-          <button class="btn btn-primary" id="downloadAllBtn" type="button" disabled>全部下载</button>
+          <button class="btn btn-primary" id="downloadZipBtn" type="button" disabled>打包下载 ZIP</button>
+          <button class="btn" id="downloadAllBtn" type="button" disabled>逐个下载</button>
           <button class="btn" id="clearBtn" type="button">清空列表</button>
         </div>
       </div>
@@ -407,16 +428,22 @@
     let browserLibsPromise = null;
     let currentPreset = 'medium';
     const items = [];
+    const queue = [];
+    let activeWorkers = 0;
     let nextId = 1;
 
     const engineBadge = document.getElementById('engineBadge');
     const subtitleText = document.getElementById('subtitleText');
     const presetsEl = document.getElementById('presets');
     const dropzone = document.getElementById('dropzone');
+    const pickFilesBtn = document.getElementById('pickFilesBtn');
+    const pickFolderBtn = document.getElementById('pickFolderBtn');
     const fileInput = document.getElementById('fileInput');
+    const folderInput = document.getElementById('folderInput');
     const resultsCard = document.getElementById('resultsCard');
     const fileListEl = document.getElementById('fileList');
     const summaryText = document.getElementById('summaryText');
+    const downloadZipBtn = document.getElementById('downloadZipBtn');
     const downloadAllBtn = document.getElementById('downloadAllBtn');
     const clearBtn = document.getElementById('clearBtn');
 
@@ -425,11 +452,11 @@
       if (mode === 'server') {
         engineBadge.className = 'badge';
         engineBadge.textContent = '● 本地 Python 引擎 · 离线处理 · 保留文字可选中';
-        subtitleText.textContent = '把 PDF 拖进来，自动压缩图片并清理冗余数据，保留文字清晰可选中';
+        subtitleText.textContent = '把 PDF 文件或整个文件夹拖进来，自动压缩图片并清理冗余数据，保留文字清晰可选中';
       } else {
         engineBadge.className = 'badge browser-mode';
         engineBadge.textContent = '● 浏览器本地引擎 · 免安装 · 文件不上传云端';
-        subtitleText.textContent = '把 PDF 拖进来，直接在浏览器内离线压缩，换任何电脑打开都能用';
+        subtitleText.textContent = '把 PDF 文件或整个文件夹拖进来，直接在浏览器内批量压缩，换任何电脑都能用';
       }
     }
 
@@ -521,12 +548,210 @@
       return browserLibsPromise;
     }
 
+    // ---- Pure-JS ZIP builder (STORE mode + UTF-8 filenames, zero dependencies) ----
+    const CRC32_TABLE = (() => {
+      const table = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) {
+          c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        table[i] = c >>> 0;
+      }
+      return table;
+    })();
+
+    function crc32(bytes) {
+      let crc = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) {
+        crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    function buildZipBlob(entries) {
+      // entries: [{ path: string, data: Uint8Array }]
+      const encoder = new TextEncoder();
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+
+      const now = new Date();
+      const dosTime =
+        ((now.getHours() & 0x1f) << 11) |
+        ((now.getMinutes() & 0x3f) << 5) |
+        ((now.getSeconds() >> 1) & 0x1f);
+      const dosDate =
+        (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+        (((now.getMonth() + 1) & 0x0f) << 5) |
+        (now.getDate() & 0x1f);
+
+      const usedPaths = new Set();
+
+      for (const entry of entries) {
+        let cleanPath = entry.path.replace(/^\/+/, '').replace(/\\/g, '/');
+        if (usedPaths.has(cleanPath)) {
+          const dotIdx = cleanPath.lastIndexOf('.');
+          const base = dotIdx > 0 ? cleanPath.slice(0, dotIdx) : cleanPath;
+          const ext = dotIdx > 0 ? cleanPath.slice(dotIdx) : '';
+          let n = 2;
+          while (usedPaths.has(`${base}_${n}${ext}`)) n++;
+          cleanPath = `${base}_${n}${ext}`;
+        }
+        usedPaths.add(cleanPath);
+
+        const nameBytes = encoder.encode(cleanPath);
+        const data = entry.data;
+        const crc = crc32(data);
+        const size = data.byteLength;
+
+        const localHeader = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHeader.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);          // version needed
+        lv.setUint16(6, 0x0800, true);      // UTF-8 filename flag
+        lv.setUint16(8, 0, true);           // method: STORE
+        lv.setUint16(10, dosTime, true);
+        lv.setUint16(12, dosDate, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, size, true);
+        lv.setUint32(22, size, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        localHeader.set(nameBytes, 30);
+
+        localParts.push(localHeader, data);
+
+        const centralHeader = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(centralHeader.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);      // UTF-8 filename flag
+        cv.setUint16(10, 0, true);          // method: STORE
+        cv.setUint16(12, dosTime, true);
+        cv.setUint16(14, dosDate, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, size, true);
+        cv.setUint32(24, size, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        centralHeader.set(nameBytes, 46);
+
+        centralParts.push(centralHeader);
+        offset += localHeader.length + size;
+      }
+
+      let centralSize = 0;
+      for (const part of centralParts) centralSize += part.length;
+
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, centralSize, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+    }
+
+    // ---- Folder & File Drag-and-Drop Extraction ----
+    function readAllDirEntries(dirReader) {
+      return new Promise((resolve, reject) => {
+        const all = [];
+        function readBatch() {
+          dirReader.readEntries(
+            (batch) => {
+              if (!batch.length) {
+                resolve(all);
+              } else {
+                all.push(...batch);
+                readBatch();
+              }
+            },
+            reject
+          );
+        }
+        readBatch();
+      });
+    }
+
+    function fileFromEntry(fileEntry) {
+      return new Promise((resolve, reject) => {
+        fileEntry.file(resolve, reject);
+      });
+    }
+
+    async function traverseEntry(entry, prefix = '') {
+      if (!entry) return [];
+      if (entry.isFile) {
+        const file = await fileFromEntry(entry);
+        const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+        return [{ file, relPath }];
+      }
+      if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const children = await readAllDirEntries(reader);
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const results = [];
+        for (const child of children) {
+          const sub = await traverseEntry(child, nextPrefix);
+          results.push(...sub);
+        }
+        return results;
+      }
+      return [];
+    }
+
+    async function extractDroppedFiles(dataTransfer) {
+      const dtItems = dataTransfer.items;
+      if (dtItems && dtItems.length > 0 && typeof dtItems[0].webkitGetAsEntry === 'function') {
+        const entries = [];
+        for (let i = 0; i < dtItems.length; i++) {
+          const entry = dtItems[i].webkitGetAsEntry();
+          if (entry) entries.push(entry);
+        }
+        if (entries.length > 0) {
+          const collected = [];
+          for (const entry of entries) {
+            const files = await traverseEntry(entry);
+            collected.push(...files);
+          }
+          return collected;
+        }
+      }
+      return Array.from(dataTransfer.files).map((file) => ({
+        file,
+        relPath: file.webkitRelativePath || file.name,
+      }));
+    }
+
+    // ---- UI Events ----
     presetsEl.addEventListener('click', (e) => {
       const btn = e.target.closest('.preset-btn');
       if (!btn) return;
       currentPreset = btn.dataset.preset;
       presetsEl.querySelectorAll('.preset-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
+    });
+
+    pickFilesBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
+
+    pickFolderBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      folderInput.click();
     });
 
     dropzone.addEventListener('click', () => fileInput.click());
@@ -540,15 +765,33 @@
       dropzone.classList.remove('dragover');
     });
 
-    dropzone.addEventListener('drop', (e) => {
+    dropzone.addEventListener('drop', async (e) => {
       e.preventDefault();
       dropzone.classList.remove('dragover');
-      handleFiles(e.dataTransfer.files);
+      try {
+        const records = await extractDroppedFiles(e.dataTransfer);
+        handleFileRecords(records);
+      } catch (err) {
+        alert('读取文件夹失败：' + (err.message || err));
+      }
     });
 
     fileInput.addEventListener('change', (e) => {
-      handleFiles(e.target.files);
+      const records = Array.from(e.target.files).map((file) => ({
+        file,
+        relPath: file.name,
+      }));
+      handleFileRecords(records);
       fileInput.value = '';
+    });
+
+    folderInput.addEventListener('change', (e) => {
+      const records = Array.from(e.target.files).map((file) => ({
+        file,
+        relPath: file.webkitRelativePath || file.name,
+      }));
+      handleFileRecords(records);
+      folderInput.value = '';
     });
 
     clearBtn.addEventListener('click', () => {
@@ -556,15 +799,48 @@
         if (item.url) URL.revokeObjectURL(item.url);
       });
       items.length = 0;
+      queue.length = 0;
       render();
     });
 
     downloadAllBtn.addEventListener('click', () => {
       items.forEach((item, idx) => {
         if (item.status === 'done' && item.url) {
-          setTimeout(() => triggerDownload(item), idx * 150);
+          setTimeout(() => triggerDownload(item), idx * 180);
         }
       });
+    });
+
+    downloadZipBtn.addEventListener('click', async () => {
+      const doneItems = items.filter((i) => i.status === 'done' && i.blob);
+      if (!doneItems.length) return;
+
+      downloadZipBtn.disabled = true;
+      const origText = downloadZipBtn.textContent;
+      downloadZipBtn.textContent = '正在打包 ZIP...';
+
+      try {
+        const entries = [];
+        for (const item of doneItems) {
+          const buf = await item.blob.arrayBuffer();
+          entries.push({
+            path: outputZipPath(item.relPath),
+            data: new Uint8Array(buf),
+          });
+        }
+        const zipBlob = buildZipBlob(entries);
+        const url = URL.createObjectURL(zipBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `compressed_pdfs_${doneItems.length}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } finally {
+        downloadZipBtn.textContent = origText;
+        render();
+      }
     });
 
     function formatSize(bytes) {
@@ -581,6 +857,13 @@
       return name + '_compressed.pdf';
     }
 
+    function outputZipPath(relPath) {
+      const parts = relPath.replace(/^\/+/, '').split('/');
+      const last = parts.pop() || 'document.pdf';
+      parts.push(outputFileName(last));
+      return parts.join('/');
+    }
+
     function triggerDownload(item) {
       const a = document.createElement('a');
       a.href = item.url;
@@ -590,34 +873,62 @@
       a.remove();
     }
 
-    function handleFiles(fileList) {
-      const pdfs = Array.from(fileList).filter(
-        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    function isPdfFile(file) {
+      return (
+        file &&
+        !file.name.startsWith('._') &&
+        (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))
       );
-      if (!pdfs.length) {
-        alert('请选择 PDF 文件');
+    }
+
+    function handleFileRecords(records) {
+      const pdfRecords = records.filter((r) => isPdfFile(r.file));
+      if (!pdfRecords.length) {
+        alert('未找到 PDF 文件（请确认拖入的文件或文件夹中包含 .pdf 文件）');
         return;
       }
 
-      pdfs.forEach((file) => {
-        const item = {
-          id: nextId++,
-          file,
-          preset: currentPreset,
-          status: 'compressing',
-          progressText: `正在压缩（${formatSize(file.size)}）...`,
-          originalSize: file.size,
-          compressedSize: null,
-          savedPercent: null,
-          pageCount: null,
-          url: null,
-          error: null,
-        };
-        items.unshift(item);
-        compressItem(item);
-      });
+      // Preserve order within folder
+      const newItems = pdfRecords.map(({ file, relPath }) => ({
+        id: nextId++,
+        file,
+        relPath: relPath || file.name,
+        preset: currentPreset,
+        status: 'queued',
+        progressText: `排队等待压缩（${formatSize(file.size)}）...`,
+        originalSize: file.size,
+        compressedSize: null,
+        savedPercent: null,
+        pageCount: null,
+        blob: null,
+        url: null,
+        error: null,
+      }));
+
+      for (let i = newItems.length - 1; i >= 0; i--) {
+        items.unshift(newItems[i]);
+      }
+      for (const item of newItems) {
+        queue.push(item);
+      }
 
       render();
+      pumpQueue();
+    }
+
+    async function pumpQueue() {
+      await engineReadyPromise;
+      const maxConcurrency = engineMode === 'server' ? 2 : 1;
+      while (activeWorkers < maxConcurrency && queue.length > 0) {
+        const item = queue.shift();
+        // Skip if cleared
+        if (!items.includes(item)) continue;
+        activeWorkers++;
+        compressItem(item).finally(() => {
+          activeWorkers--;
+          pumpQueue();
+        });
+      }
     }
 
     async function compressViaServer(item, buffer) {
@@ -724,22 +1035,17 @@
       item.progressText = '正在生成压缩后的 PDF...';
       render();
 
-      let outBytes = await outDoc.save({ useObjectStreams: true });
+      const outBytes = await outDoc.save({ useObjectStreams: true });
       const originalSize = buffer.byteLength;
-      let blob;
-
-      // Never return a file larger than the original
-      if (outBytes.byteLength >= originalSize) {
-        blob = new Blob([buffer], { type: 'application/pdf' });
-      } else {
-        blob = new Blob([outBytes], { type: 'application/pdf' });
-      }
+      const blob =
+        outBytes.byteLength >= originalSize
+          ? new Blob([buffer], { type: 'application/pdf' })
+          : new Blob([outBytes], { type: 'application/pdf' });
 
       const compressedSize = blob.size;
       const savedBytes = Math.max(0, originalSize - compressedSize);
-      const savedPercent = originalSize > 0
-        ? Math.round((savedBytes / originalSize) * 1000) / 10
-        : 0;
+      const savedPercent =
+        originalSize > 0 ? Math.round((savedBytes / originalSize) * 1000) / 10 : 0;
 
       return {
         blob,
@@ -751,6 +1057,10 @@
     }
 
     async function compressItem(item) {
+      item.status = 'compressing';
+      item.progressText = `正在压缩（${formatSize(item.originalSize)}）...`;
+      render();
+
       try {
         await engineReadyPromise;
 
@@ -772,7 +1082,6 @@
             result = await compressViaServer(item, buffer);
           } catch (err) {
             if (err.isHttpError) throw err;
-            // Local Python server unreachable -> gracefully fall back to browser mode
             setEngineMode('browser');
             result = await compressViaBrowser(item, buffer);
           }
@@ -780,6 +1089,7 @@
           result = await compressViaBrowser(item, buffer);
         }
 
+        item.blob = result.blob;
         item.url = URL.createObjectURL(result.blob);
         item.originalSize = result.originalSize;
         item.compressedSize = result.compressedSize;
@@ -807,9 +1117,10 @@
 
       summaryText.innerHTML =
         doneItems.length > 0
-          ? `共 ${items.length} 个文件，已完成 ${doneItems.length} 个，累计节省 <strong>${formatSize(totalSaved)}</strong>`
-          : `共 ${items.length} 个文件，正在压缩...`;
+          ? `共 ${items.length} 个 PDF，已完成 ${doneItems.length} 个，累计节省 <strong>${formatSize(totalSaved)}</strong>`
+          : `共 ${items.length} 个 PDF，正在依次压缩...`;
 
+      downloadZipBtn.disabled = doneItems.length === 0;
       downloadAllBtn.disabled = doneItems.length === 0;
 
       fileListEl.innerHTML = '';
@@ -822,13 +1133,25 @@
 
         const name = document.createElement('div');
         name.className = 'file-name';
-        name.textContent = item.file.name;
+        const slashIdx = item.relPath.lastIndexOf('/');
+        if (slashIdx > 0) {
+          const dirSpan = document.createElement('span');
+          dirSpan.className = 'file-path';
+          dirSpan.textContent = item.relPath.slice(0, slashIdx + 1);
+          name.appendChild(dirSpan);
+          name.appendChild(document.createTextNode(item.relPath.slice(slashIdx + 1)));
+        } else {
+          name.textContent = item.file.name;
+        }
+        name.title = item.relPath;
         info.appendChild(name);
 
         const meta = document.createElement('div');
         meta.className = 'file-meta';
 
-        if (item.status === 'compressing') {
+        if (item.status === 'queued') {
+          meta.innerHTML = `<span>${item.progressText}</span>`;
+        } else if (item.status === 'compressing') {
           meta.innerHTML = `<span class="spinner"></span> <span>${item.progressText}</span>`;
         } else if (item.status === 'done') {
           const pages = item.pageCount ? `${item.pageCount} 页 · ` : '';
