@@ -134,6 +134,8 @@ def compress_pdf_bytes(pdf_bytes: bytes, preset_name: str = "medium") -> tuple[b
 
 
 class CompressorHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format, *args):
         sys.stderr.write(f"[PDF Compressor] {format % args}\n")
 

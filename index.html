@@ -484,10 +484,17 @@
 
     async function compressItem(item) {
       try {
+        let buffer;
+        try {
+          buffer = await item.file.arrayBuffer();
+        } catch (_) {
+          throw new Error('无法读取该文件（请确认文件已下载到本地且有访问权限）');
+        }
+
         const resp = await fetch(`/api/compress?preset=${encodeURIComponent(item.preset)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/pdf' },
-          body: item.file,
+          body: buffer,
         });
 
         if (!resp.ok) {
