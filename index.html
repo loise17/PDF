@@ -1226,14 +1226,12 @@
           zip.file(entryPath, buf, {
             binary: true,
             createFolders: true,
-            unixPermissions: '644',
-            dosPermissions: 0x20,
           });
         }
         zipBlob = await zip.generateAsync({
           type: 'blob',
           compression: 'STORE',
-          platform: 'UNIX',
+          platform: 'DOS',
         });
       } else {
         const entries = [];
