@@ -360,6 +360,45 @@
       word-break: break-all;
       line-height: 1.45;
     }
+
+    .auto-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--text);
+    }
+
+    .auto-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 500;
+    }
+
+    .auto-check input {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+
+    .auto-dir-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
   </style>
 </head>
 <body>
@@ -404,13 +443,23 @@
         <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple class="hidden" />
         <input type="file" id="folderInput" webkitdirectory directory multiple class="hidden" />
       </div>
+      <div class="auto-bar">
+        <label class="auto-check">
+          <input type="checkbox" id="autoExportCheckbox" checked />
+          <span>压缩完成后自动导出同名文件夹</span>
+        </label>
+        <div class="auto-dir-status">
+          <span id="autoDirLabel"></span>
+          <button class="btn hidden" id="setAutoDirBtn" type="button">选择输出位置</button>
+        </div>
+      </div>
     </section>
 
     <section class="card hidden" id="resultsCard">
       <div class="list-header">
         <div class="summary" id="summaryText">共 0 个文件</div>
         <div class="actions">
-          <button class="btn btn-primary" id="exportFolderBtn" type="button" disabled>导出为文件夹</button>
+          <button class="btn btn-primary" id="exportFolderBtn" type="button" disabled>导出同名文件夹</button>
           <button class="btn" id="downloadZipBtn" type="button" disabled>打包下载 ZIP</button>
           <button class="btn" id="clearBtn" type="button">清空列表</button>
         </div>
@@ -455,6 +504,9 @@
     const queue = [];
     let activeWorkers = 0;
     let nextId = 1;
+    let nextBatchId = 1;
+    const exportedBatches = new Set();
+    let autoParentDirHandle = null;
 
     const engineBadge = document.getElementById('engineBadge');
     const subtitleText = document.getElementById('subtitleText');
@@ -464,6 +516,9 @@
     const pickFolderBtn = document.getElementById('pickFolderBtn');
     const fileInput = document.getElementById('fileInput');
     const folderInput = document.getElementById('folderInput');
+    const autoExportCheckbox = document.getElementById('autoExportCheckbox');
+    const autoDirLabel = document.getElementById('autoDirLabel');
+    const setAutoDirBtn = document.getElementById('setAutoDirBtn');
     const resultsCard = document.getElementById('resultsCard');
     const fileListEl = document.getElementById('fileList');
     const summaryText = document.getElementById('summaryText');
@@ -474,6 +529,33 @@
     const exportBannerText = document.getElementById('exportBannerText');
     const openFolderBtn = document.getElementById('openFolderBtn');
     let lastExportedServerFolder = null;
+
+    function updateAutoDirUI() {
+      if (autoParentDirHandle) {
+        autoDirLabel.textContent = `自动保存到：${autoParentDirHandle.name}/`;
+      } else if (engineMode === 'server') {
+        autoDirLabel.textContent = '自动保存到本地输出目录';
+      } else {
+        autoDirLabel.textContent = '自动导出同名压缩包（或选目录直出）';
+      }
+      if (typeof window.showDirectoryPicker === 'function') {
+        setAutoDirBtn.classList.remove('hidden');
+        setAutoDirBtn.textContent = autoParentDirHandle ? '更换输出位置' : '选择输出位置';
+      } else {
+        setAutoDirBtn.classList.add('hidden');
+      }
+    }
+
+    setAutoDirBtn.addEventListener('click', async () => {
+      try {
+        autoParentDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        updateAutoDirUI();
+      } catch (err) {
+        if (err && err.name !== 'AbortError') {
+          alert('无法选择输出位置：' + (err.message || err));
+        }
+      }
+    });
 
     function setEngineMode(mode) {
       engineMode = mode;
@@ -486,6 +568,7 @@
         engineBadge.textContent = '● 浏览器本地引擎 · 免安装 · 文件不上传云端';
         subtitleText.textContent = '把 PDF 文件或整个文件夹拖进来，直接在浏览器内批量压缩，换任何电脑都能用';
       }
+      updateAutoDirUI();
     }
 
     async function detectEngine() {
@@ -949,7 +1032,7 @@
         parts: item.relPath.replace(/^\/+/, '').replace(/\\/g, '/').split('/').filter(Boolean),
       }));
 
-      // If all files came from a single root folder, name output "<root>_已压缩" and keep inner paths clean
+      // If all files came from a single root folder (e.g. "123"), export a same-named folder "123"
       let commonRoot = null;
       if (normalized.length > 0 && normalized.every((x) => x.parts.length >= 2)) {
         const firstRoot = normalized[0].parts[0];
@@ -961,7 +1044,7 @@
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
-      const outputFolderName = commonRoot ? `${commonRoot}_已压缩` : `PDF_已压缩_${stamp}`;
+      const outputFolderName = commonRoot || `PDF_${stamp}`;
 
       const used = new Set();
       const planned = normalized.map(({ item, parts }) => {
@@ -983,8 +1066,8 @@
       return { outputFolderName, planned };
     }
 
-    async function exportViaDirectoryPicker(outputFolderName, planned, onProgress) {
-      const parentHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    async function exportViaDirectoryPicker(outputFolderName, planned, onProgress, existingParentHandle = null) {
+      const parentHandle = existingParentHandle || (await window.showDirectoryPicker({ mode: 'readwrite' }));
       const rootOutHandle = await parentHandle.getDirectoryHandle(outputFolderName, { create: true });
 
       for (let i = 0; i < planned.length; i++) {
@@ -1153,9 +1236,12 @@
         return;
       }
 
+      const batchId = nextBatchId++;
+
       // Preserve order within folder
       const newItems = pdfRecords.map(({ file, relPath }) => ({
         id: nextId++,
+        batchId,
         file,
         relPath: relPath || file.name,
         preset: currentPreset,
@@ -1181,6 +1267,53 @@
       pumpQueue();
     }
 
+    async function maybeAutoExportBatch(batchId) {
+      if (!autoExportCheckbox.checked || exportedBatches.has(batchId)) return;
+      const batchItems = items.filter((i) => i.batchId === batchId);
+      if (!batchItems.length) return;
+
+      const stillRunning = batchItems.some(
+        (i) => i.status === 'queued' || i.status === 'compressing'
+      );
+      if (stillRunning) return;
+
+      exportedBatches.add(batchId);
+      const doneItems = batchItems.filter((i) => i.status === 'done' && i.blob);
+      if (!doneItems.length) return;
+
+      const { outputFolderName, planned } = buildExportPlan(doneItems);
+      const onProgress = (cur, total) => {
+        showExportBanner(`正在自动导出同名文件夹「${outputFolderName}」(${cur}/${total})...`);
+      };
+
+      try {
+        if (autoParentDirHandle) {
+          const displayPath = await exportViaDirectoryPicker(
+            outputFolderName,
+            planned,
+            onProgress,
+            autoParentDirHandle
+          );
+          showExportBanner(`✅ 已自动导出同名文件夹「${displayPath}」（共 ${planned.length} 个 PDF）`);
+          return;
+        }
+
+        if (engineMode === 'server') {
+          const folderPath = await exportViaLocalServer(outputFolderName, planned, onProgress);
+          showExportBanner(`✅ 已自动导出同名文件夹：${folderPath}（共 ${planned.length} 个 PDF）`, folderPath);
+          return;
+        }
+
+        // Pure browser mode without a pre-selected folder: auto-download same-named zip
+        await triggerZipExport(doneItems);
+        showExportBanner(
+          `✅ 已自动导出「${outputFolderName}.zip」（解压即为同名文件夹 ${outputFolderName}，共 ${planned.length} 个 PDF）。如需直接输出文件夹，可点击上方「选择输出位置」。`
+        );
+      } catch (err) {
+        showExportBanner(`自动导出失败（${err.message || err}），可点击「导出同名文件夹」重试。`);
+      }
+    }
+
     async function pumpQueue() {
       await engineReadyPromise;
       const maxConcurrency = engineMode === 'server' ? 2 : 1;
@@ -1191,6 +1324,7 @@
         activeWorkers++;
         compressItem(item).finally(() => {
           activeWorkers--;
+          maybeAutoExportBatch(item.batchId);
           pumpQueue();
         });
       }
