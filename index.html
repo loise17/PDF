@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF 本地压缩工具</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --text: #18202c;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --success: #059669;
+      --success-soft: #ecfdf5;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --radius: 16px;
+      --shadow: 0 8px 30px rgba(15, 23, 42, 0.06);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: radial-gradient(circle at top, #eef4ff 0%, var(--bg) 45%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 36px 20px 64px;
+    }
+
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+
+    header {
+      text-align: center;
+      margin-bottom: 28px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--success-soft);
+      color: var(--success);
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 30px;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 24px;
+      margin-bottom: 20px;
+    }
+
+    .section-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      margin: 0 0 12px;
+    }
+
+    .presets {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    @media (max-width: 640px) {
+      .presets {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .preset-btn {
+      text-align: left;
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .preset-btn:hover {
+      border-color: #93c5fd;
+      background: #fafcff;
+    }
+
+    .preset-btn.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+    }
+
+    .preset-name {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .preset-tag {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--primary);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    .preset-desc {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .dropzone {
+      border: 2px dashed #cbd5e1;
+      border-radius: 14px;
+      padding: 44px 20px;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.18s ease;
+      background: #fafbfd;
+    }
+
+    .dropzone:hover,
+    .dropzone.dragover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .dropzone-icon {
+      width: 52px;
+      height: 52px;
+      margin: 0 auto 14px;
+      border-radius: 14px;
+      background: #e0ecff;
+      color: var(--primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+    }
+
+    .dropzone-title {
+      font-size: 17px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .dropzone-hint {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .list-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .summary {
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .summary strong {
+      color: var(--success);
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: #f8fafc;
+      border-color: #cbd5e1;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .file-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: #fff;
+    }
+
+    .file-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .file-name {
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 4px;
+    }
+
+    .file-meta {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .ratio-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .ratio-pill.neutral {
+      background: #f1f5f9;
+      color: var(--muted);
+    }
+
+    .error-text {
+      color: var(--danger);
+      font-size: 12px;
+    }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid #cbd5e1;
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      display: inline-block;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="badge">● 本地离线处理 · 文件不上传云端</div>
+      <h1>PDF 压缩工具</h1>
+      <p class="subtitle">把 PDF 拖进来，自动压缩图片并清理冗余数据，保留文字清晰可选中</p>
+    </header>
+
+    <section class="card">
+      <div class="section-title">1. 选择压缩档位</div>
+      <div class="presets" id="presets">
+        <button class="preset-btn" data-preset="high" type="button">
+          <div class="preset-name">轻度压缩</div>
+          <div class="preset-desc">高画质保留，适合打印、合同与精细排版</div>
+        </button>
+        <button class="preset-btn active" data-preset="medium" type="button">
+          <div class="preset-name">
+            均衡压缩
+            <span class="preset-tag">推荐</span>
+          </div>
+          <div class="preset-desc">清晰度与体积兼顾，适合日常传阅与存档</div>
+        </button>
+        <button class="preset-btn" data-preset="low" type="button">
+          <div class="preset-name">极限压缩</div>
+          <div class="preset-desc">尽可能减小体积，适合邮件附件或微信发送</div>
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">2. 拖入或选择 PDF 文件（支持批量）</div>
+      <div class="dropzone" id="dropzone">
+        <div class="dropzone-icon">📄</div>
+        <div class="dropzone-title">将 PDF 文件拖拽到这里，或点击选择</div>
+        <div class="dropzone-hint">支持同时拖入多个 PDF，单个文件最大 300MB</div>
+        <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple class="hidden" />
+      </div>
+    </section>
+
+    <section class="card hidden" id="resultsCard">
+      <div class="list-header">
+        <div class="summary" id="summaryText">共 0 个文件</div>
+        <div class="actions">
+          <button class="btn btn-primary" id="downloadAllBtn" type="button" disabled>全部下载</button>
+          <button class="btn" id="clearBtn" type="button">清空列表</button>
+        </div>
+      </div>
+      <div class="file-list" id="fileList"></div>
+    </section>
+  </div>
+
+  <script>
+    let currentPreset = 'medium';
+    const items = [];
+    let nextId = 1;
+
+    const presetsEl = document.getElementById('presets');
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+    const resultsCard = document.getElementById('resultsCard');
+    const fileListEl = document.getElementById('fileList');
+    const summaryText = document.getElementById('summaryText');
+    const downloadAllBtn = document.getElementById('downloadAllBtn');
+    const clearBtn = document.getElementById('clearBtn');
+
+    presetsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.preset-btn');
+      if (!btn) return;
+      currentPreset = btn.dataset.preset;
+      presetsEl.querySelectorAll('.preset-btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+
+    dropzone.addEventListener('click', () => fileInput.click());
+
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+
+    dropzone.addEventListener('dragleave', () => {
+      dropzone.classList.remove('dragover');
+    });
+
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      handleFiles(e.dataTransfer.files);
+    });
+
+    fileInput.addEventListener('change', (e) => {
+      handleFiles(e.target.files);
+      fileInput.value = '';
+    });
+
+    clearBtn.addEventListener('click', () => {
+      items.forEach((item) => {
+        if (item.url) URL.revokeObjectURL(item.url);
+      });
+      items.length = 0;
+      render();
+    });
+
+    downloadAllBtn.addEventListener('click', () => {
+      items.forEach((item, idx) => {
+        if (item.status === 'done' && item.url) {
+          setTimeout(() => triggerDownload(item), idx * 150);
+        }
+      });
+    });
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function outputFileName(name) {
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.pdf')) {
+        return name.slice(0, -4) + '_compressed.pdf';
+      }
+      return name + '_compressed.pdf';
+    }
+
+    function triggerDownload(item) {
+      const a = document.createElement('a');
+      a.href = item.url;
+      a.download = outputFileName(item.file.name);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    function handleFiles(fileList) {
+      const pdfs = Array.from(fileList).filter(
+        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      );
+      if (!pdfs.length) {
+        alert('请选择 PDF 文件');
+        return;
+      }
+
+      pdfs.forEach((file) => {
+        const item = {
+          id: nextId++,
+          file,
+          preset: currentPreset,
+          status: 'compressing',
+          originalSize: file.size,
+          compressedSize: null,
+          savedPercent: null,
+          pageCount: null,
+          url: null,
+          error: null,
+        };
+        items.unshift(item);
+        compressItem(item);
+      });
+
+      render();
+    }
+
+    async function compressItem(item) {
+      try {
+        const resp = await fetch(`/api/compress?preset=${encodeURIComponent(item.preset)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/pdf' },
+          body: item.file,
+        });
+
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const data = await resp.json();
+            if (data.error) errMsg = data.error;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+
+        const blob = await resp.blob();
+        item.url = URL.createObjectURL(blob);
+        item.originalSize = Number(resp.headers.get('X-Original-Size')) || item.file.size;
+        item.compressedSize = Number(resp.headers.get('X-Compressed-Size')) || blob.size;
+        item.savedPercent = Number(resp.headers.get('X-Saved-Percent')) || 0;
+        item.pageCount = Number(resp.headers.get('X-Page-Count')) || null;
+        item.status = 'done';
+      } catch (err) {
+        item.status = 'error';
+        item.error = err.message || '压缩失败';
+      }
+      render();
+    }
+
+    function render() {
+      if (items.length === 0) {
+        resultsCard.classList.add('hidden');
+        return;
+      }
+      resultsCard.classList.remove('hidden');
+
+      const doneItems = items.filter((i) => i.status === 'done');
+      const totalOrig = doneItems.reduce((s, i) => s + i.originalSize, 0);
+      const totalComp = doneItems.reduce((s, i) => s + i.compressedSize, 0);
+      const totalSaved = Math.max(0, totalOrig - totalComp);
+
+      summaryText.innerHTML =
+        doneItems.length > 0
+          ? `共 ${items.length} 个文件，已完成 ${doneItems.length} 个，累计节省 <strong>${formatSize(totalSaved)}</strong>`
+          : `共 ${items.length} 个文件，正在压缩...`;
+
+      downloadAllBtn.disabled = doneItems.length === 0;
+
+      fileListEl.innerHTML = '';
+      items.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'file-item';
+
+        const info = document.createElement('div');
+        info.className = 'file-info';
+
+        const name = document.createElement('div');
+        name.className = 'file-name';
+        name.textContent = item.file.name;
+        info.appendChild(name);
+
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+
+        if (item.status === 'compressing') {
+          meta.innerHTML = `<span class="spinner"></span> <span>正在压缩（${formatSize(item.originalSize)}）...</span>`;
+        } else if (item.status === 'done') {
+          const pages = item.pageCount ? `${item.pageCount} 页 · ` : '';
+          const pillClass = item.savedPercent > 0 ? 'ratio-pill' : 'ratio-pill neutral';
+          const pillText = item.savedPercent > 0 ? `-${item.savedPercent}%` : '已是最小';
+          meta.innerHTML = `<span>${pages}${formatSize(item.originalSize)} → <strong>${formatSize(item.compressedSize)}</strong></span> <span class="${pillClass}">${pillText}</span>`;
+        } else {
+          meta.innerHTML = `<span class="error-text">${item.error}</span>`;
+        }
+
+        info.appendChild(meta);
+        row.appendChild(info);
+
+        if (item.status === 'done') {
+          const btn = document.createElement('button');
+          btn.className = 'btn btn-primary';
+          btn.type = 'button';
+          btn.textContent = '下载';
+          btn.addEventListener('click', () => triggerDownload(item));
+          row.appendChild(btn);
+        }
+
+        fileListEl.appendChild(row);
+      });
+    }
+  </script>
+</body>
+</html>
