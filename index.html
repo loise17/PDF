@@ -16,6 +16,8 @@
       --primary-soft: #eff6ff;
       --success: #059669;
       --success-soft: #ecfdf5;
+      --warning: #b45309;
+      --warning-soft: #fffbeb;
       --danger: #dc2626;
       --danger-soft: #fef2f2;
       --radius: 16px;
@@ -56,6 +58,11 @@
       font-size: 12px;
       font-weight: 600;
       margin-bottom: 12px;
+    }
+
+    .badge.browser-mode {
+      background: var(--primary-soft);
+      color: var(--primary);
     }
 
     h1 {
@@ -308,6 +315,7 @@
       border-radius: 50%;
       animation: spin 0.7s linear infinite;
       display: inline-block;
+      flex-shrink: 0;
     }
 
     @keyframes spin {
@@ -322,9 +330,9 @@
 <body>
   <div class="container">
     <header>
-      <div class="badge">● 本地离线处理 · 文件不上传云端</div>
+      <div class="badge" id="engineBadge">● 正在检测运行引擎...</div>
       <h1>PDF 压缩工具</h1>
-      <p class="subtitle">把 PDF 拖进来，自动压缩图片并清理冗余数据，保留文字清晰可选中</p>
+      <p class="subtitle" id="subtitleText">把 PDF 拖进来，自动压缩文件体积，所有处理均在本地完成，文件不上传任何服务器</p>
     </header>
 
     <section class="card">
@@ -353,7 +361,7 @@
       <div class="dropzone" id="dropzone">
         <div class="dropzone-icon">📄</div>
         <div class="dropzone-title">将 PDF 文件拖拽到这里，或点击选择</div>
-        <div class="dropzone-hint">支持同时拖入多个 PDF，单个文件最大 300MB</div>
+        <div class="dropzone-hint">支持同时拖入多个 PDF，完全在你的设备本地处理</div>
         <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple class="hidden" />
       </div>
     </section>
@@ -371,10 +379,38 @@
   </div>
 
   <script>
+    const BROWSER_PRESETS = {
+      high:   { scale: 1.8,  maxDim: 2200, quality: 0.82 },
+      medium: { scale: 1.35, maxDim: 1600, quality: 0.65 },
+      low:    { scale: 1.0,  maxDim: 1100, quality: 0.45 },
+    };
+
+    const SCRIPT_CANDIDATES = {
+      pdfjs: [
+        'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js',
+        'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+      ],
+      pdfjsWorker: [
+        'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js',
+        'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
+      ],
+      pdfLib: [
+        'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js',
+        'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
+      ],
+    };
+
+    let engineMode = 'detecting'; // 'server' | 'browser'
+    let browserLibsPromise = null;
     let currentPreset = 'medium';
     const items = [];
     let nextId = 1;
 
+    const engineBadge = document.getElementById('engineBadge');
+    const subtitleText = document.getElementById('subtitleText');
     const presetsEl = document.getElementById('presets');
     const dropzone = document.getElementById('dropzone');
     const fileInput = document.getElementById('fileInput');
@@ -383,6 +419,107 @@
     const summaryText = document.getElementById('summaryText');
     const downloadAllBtn = document.getElementById('downloadAllBtn');
     const clearBtn = document.getElementById('clearBtn');
+
+    function setEngineMode(mode) {
+      engineMode = mode;
+      if (mode === 'server') {
+        engineBadge.className = 'badge';
+        engineBadge.textContent = '● 本地 Python 引擎 · 离线处理 · 保留文字可选中';
+        subtitleText.textContent = '把 PDF 拖进来，自动压缩图片并清理冗余数据，保留文字清晰可选中';
+      } else {
+        engineBadge.className = 'badge browser-mode';
+        engineBadge.textContent = '● 浏览器本地引擎 · 免安装 · 文件不上传云端';
+        subtitleText.textContent = '把 PDF 拖进来，直接在浏览器内离线压缩，换任何电脑打开都能用';
+      }
+    }
+
+    async function detectEngine() {
+      if (location.protocol === 'file:') {
+        setEngineMode('browser');
+        return 'browser';
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      try {
+        const resp = await fetch('/api/health', { signal: controller.signal });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.status === 'ok') {
+            setEngineMode('server');
+            return 'server';
+          }
+        }
+      } catch (_) {
+        clearTimeout(timer);
+      }
+      setEngineMode('browser');
+      return 'browser';
+    }
+
+    const engineReadyPromise = detectEngine();
+
+    function loadScriptWithFallback(urls) {
+      return new Promise((resolve, reject) => {
+        let idx = 0;
+        function tryNext() {
+          if (idx >= urls.length) {
+            reject(new Error('无法加载浏览器压缩组件，请检查网络连接后重试'));
+            return;
+          }
+          const url = urls[idx++];
+          const script = document.createElement('script');
+          script.src = url;
+          script.async = true;
+          script.onload = () => resolve(url);
+          script.onerror = () => {
+            script.remove();
+            tryNext();
+          };
+          document.head.appendChild(script);
+        }
+        tryNext();
+      });
+    }
+
+    function ensureBrowserLibs() {
+      if (window.pdfjsLib && window.PDFLib) {
+        return Promise.resolve();
+      }
+      if (!browserLibsPromise) {
+        browserLibsPromise = (async () => {
+          if (!window.pdfjsLib) {
+            await loadScriptWithFallback(SCRIPT_CANDIDATES.pdfjs);
+          }
+          let workerUrl = SCRIPT_CANDIDATES.pdfjsWorker[0];
+          if (!window.pdfjsWorker) {
+            workerUrl = await loadScriptWithFallback(SCRIPT_CANDIDATES.pdfjsWorker);
+          }
+          if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
+            let finalWorkerSrc = workerUrl;
+            try {
+              const resp = await fetch(workerUrl);
+              if (resp.ok) {
+                const code = await resp.text();
+                finalWorkerSrc = URL.createObjectURL(
+                  new Blob([code], { type: 'application/javascript' })
+                );
+              }
+            } catch (_) {
+              // Keep CDN URL; preloaded window.pdfjsWorker acts as seamless fallback
+            }
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = finalWorkerSrc;
+          }
+          if (!window.PDFLib) {
+            await loadScriptWithFallback(SCRIPT_CANDIDATES.pdfLib);
+          }
+        })().catch((err) => {
+          browserLibsPromise = null;
+          throw err;
+        });
+      }
+      return browserLibsPromise;
+    }
 
     presetsEl.addEventListener('click', (e) => {
       const btn = e.target.closest('.preset-btn');
@@ -468,6 +605,7 @@
           file,
           preset: currentPreset,
           status: 'compressing',
+          progressText: `正在压缩（${formatSize(file.size)}）...`,
           originalSize: file.size,
           compressedSize: null,
           savedPercent: null,
@@ -482,8 +620,140 @@
       render();
     }
 
+    async function compressViaServer(item, buffer) {
+      const resp = await fetch(`/api/compress?preset=${encodeURIComponent(item.preset)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: buffer,
+      });
+
+      if (!resp.ok) {
+        let errMsg = `HTTP ${resp.status}`;
+        try {
+          const data = await resp.json();
+          if (data.error) errMsg = data.error;
+        } catch (_) {}
+        const err = new Error(errMsg);
+        err.isHttpError = true;
+        throw err;
+      }
+
+      const blob = await resp.blob();
+      return {
+        blob,
+        originalSize: Number(resp.headers.get('X-Original-Size')) || buffer.byteLength,
+        compressedSize: Number(resp.headers.get('X-Compressed-Size')) || blob.size,
+        savedPercent: Number(resp.headers.get('X-Saved-Percent')) || 0,
+        pageCount: Number(resp.headers.get('X-Page-Count')) || null,
+      };
+    }
+
+    function canvasToJpegBytes(canvas, quality) {
+      return new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('页面图像编码失败'));
+              return;
+            }
+            blob.arrayBuffer().then(resolve, reject);
+          },
+          'image/jpeg',
+          quality
+        );
+      });
+    }
+
+    async function compressViaBrowser(item, buffer) {
+      item.progressText = '正在加载浏览器压缩引擎...';
+      render();
+      await ensureBrowserLibs();
+
+      const cfg = BROWSER_PRESETS[item.preset] || BROWSER_PRESETS.medium;
+      const loadingTask = window.pdfjsLib.getDocument({
+        data: new Uint8Array(buffer.slice(0)),
+      });
+      const pdfDoc = await loadingTask.promise;
+      const numPages = pdfDoc.numPages;
+
+      const outDoc = await window.PDFLib.PDFDocument.create();
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+
+      for (let p = 1; p <= numPages; p++) {
+        item.progressText = `正在浏览器本地压缩：第 ${p} / ${numPages} 页...`;
+        render();
+
+        const page = await pdfDoc.getPage(p);
+        const origViewport = page.getViewport({ scale: 1.0 });
+        const origW = origViewport.width;
+        const origH = origViewport.height;
+
+        let renderScale = cfg.scale;
+        const maxSide = Math.max(origW, origH);
+        if (maxSide * renderScale > cfg.maxDim) {
+          renderScale = cfg.maxDim / maxSide;
+        }
+
+        const renderViewport = page.getViewport({ scale: renderScale });
+        canvas.width = Math.max(1, Math.round(renderViewport.width));
+        canvas.height = Math.max(1, Math.round(renderViewport.height));
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport: renderViewport }).promise;
+        const jpgBytes = await canvasToJpegBytes(canvas, cfg.quality);
+        const jpgImage = await outDoc.embedJpg(jpgBytes);
+
+        const newPage = outDoc.addPage([origW, origH]);
+        newPage.drawImage(jpgImage, {
+          x: 0,
+          y: 0,
+          width: origW,
+          height: origH,
+        });
+
+        page.cleanup();
+      }
+
+      canvas.width = 0;
+      canvas.height = 0;
+      await pdfDoc.destroy();
+
+      item.progressText = '正在生成压缩后的 PDF...';
+      render();
+
+      let outBytes = await outDoc.save({ useObjectStreams: true });
+      const originalSize = buffer.byteLength;
+      let blob;
+
+      // Never return a file larger than the original
+      if (outBytes.byteLength >= originalSize) {
+        blob = new Blob([buffer], { type: 'application/pdf' });
+      } else {
+        blob = new Blob([outBytes], { type: 'application/pdf' });
+      }
+
+      const compressedSize = blob.size;
+      const savedBytes = Math.max(0, originalSize - compressedSize);
+      const savedPercent = originalSize > 0
+        ? Math.round((savedBytes / originalSize) * 1000) / 10
+        : 0;
+
+      return {
+        blob,
+        originalSize,
+        compressedSize,
+        savedPercent,
+        pageCount: numPages,
+      };
+    }
+
     async function compressItem(item) {
       try {
+        await engineReadyPromise;
+
         let buffer;
         try {
           buffer = await item.file.arrayBuffer();
@@ -491,27 +761,30 @@
           throw new Error('无法读取该文件（请确认文件已下载到本地且有访问权限）');
         }
 
-        const resp = await fetch(`/api/compress?preset=${encodeURIComponent(item.preset)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/pdf' },
-          body: buffer,
-        });
-
-        if (!resp.ok) {
-          let errMsg = `HTTP ${resp.status}`;
-          try {
-            const data = await resp.json();
-            if (data.error) errMsg = data.error;
-          } catch (_) {}
-          throw new Error(errMsg);
+        const header = new Uint8Array(buffer.slice(0, 4));
+        if (header[0] !== 0x25 || header[1] !== 0x50 || header[2] !== 0x44 || header[3] !== 0x46) {
+          throw new Error('请上传有效的 PDF 文件');
         }
 
-        const blob = await resp.blob();
-        item.url = URL.createObjectURL(blob);
-        item.originalSize = Number(resp.headers.get('X-Original-Size')) || item.file.size;
-        item.compressedSize = Number(resp.headers.get('X-Compressed-Size')) || blob.size;
-        item.savedPercent = Number(resp.headers.get('X-Saved-Percent')) || 0;
-        item.pageCount = Number(resp.headers.get('X-Page-Count')) || null;
+        let result;
+        if (engineMode === 'server') {
+          try {
+            result = await compressViaServer(item, buffer);
+          } catch (err) {
+            if (err.isHttpError) throw err;
+            // Local Python server unreachable -> gracefully fall back to browser mode
+            setEngineMode('browser');
+            result = await compressViaBrowser(item, buffer);
+          }
+        } else {
+          result = await compressViaBrowser(item, buffer);
+        }
+
+        item.url = URL.createObjectURL(result.blob);
+        item.originalSize = result.originalSize;
+        item.compressedSize = result.compressedSize;
+        item.savedPercent = result.savedPercent;
+        item.pageCount = result.pageCount;
         item.status = 'done';
       } catch (err) {
         item.status = 'error';
@@ -556,7 +829,7 @@
         meta.className = 'file-meta';
 
         if (item.status === 'compressing') {
-          meta.innerHTML = `<span class="spinner"></span> <span>正在压缩（${formatSize(item.originalSize)}）...</span>`;
+          meta.innerHTML = `<span class="spinner"></span> <span>${item.progressText}</span>`;
         } else if (item.status === 'done') {
           const pages = item.pageCount ? `${item.pageCount} 页 · ` : '';
           const pillClass = item.savedPercent > 0 ? 'ratio-pill' : 'ratio-pill neutral';
