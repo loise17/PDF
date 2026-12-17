@@ -1230,7 +1230,9 @@
         }
         zipBlob = await zip.generateAsync({
           type: 'blob',
-          compression: 'STORE',
+          mimeType: 'application/zip',
+          compression: 'DEFLATE',
+          compressionOptions: { level: 1 },
           platform: 'DOS',
         });
       } else {
